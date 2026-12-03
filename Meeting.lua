@@ -851,12 +851,23 @@ function Meeting.HasUnitXP()
     return hasUnitXP
 end
 
+function Meeting.IsAFK()
+    if type(IsChatAFK) == "function" then
+        return IsChatAFK() and true or false
+    end
+    return Meeting.isAFK and true or false
+end
+
 function Meeting.NotifyTaskbar()
-    if not Meeting.HasUnitXP() then return end
     local now = GetTime()
     if now - lastTaskbarNotify < 5 then return end
-    lastTaskbarNotify = now
-    pcall(UnitXP, "notify", "taskbarIcon")
+    if Meeting.HasUnitXP() then
+        lastTaskbarNotify = now
+        pcall(UnitXP, "notify", "taskbarIcon")
+    elseif type(FlashClientIcon) == "function" then
+        lastTaskbarNotify = now
+        pcall(FlashClientIcon, true)
+    end
 end
 
 SLASH_MEETING1 = "/meeting"

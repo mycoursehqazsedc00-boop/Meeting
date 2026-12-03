@@ -445,18 +445,27 @@ searchInput:SetScript("OnTextChanged", function()
         -- 检测是否包含中文字符（判断是否在输入中文）
         local hasChinese = string.find(text, "[^\1-\127]")
         
-        -- 取消之前的延迟搜索计时器
+        -- Cancel any pending delayed search timer
         if Meeting.searchInfo.timer then
             Meeting.searchInfo.timer:Cancel()
             Meeting.searchInfo.timer = nil
         end
-        
-        if hasChinese then
-            -- 如果有中文，可能是拼音输入法正在输入，延迟搜索
+
+        -- ClassicAPI: exact IME composition detection (instant search on commit, no 5s delay)
+        if type(this.IsInIMECompositionMode) == "function" then
+            if this:IsInIMECompositionMode() then
+                Meeting.searchInfo.isComposing = true
+                Meeting.searchInfo.lastSearchText = text
+            else
+                Meeting.searchInfo.text = text
+                Meeting.searchInfo.isComposing = false
+                Meeting.BrowserFrame:UpdateList(true)
+            end
+        elseif hasChinese then
+            -- Fallback without ClassicAPI: delay 5s to avoid Pinyin intermediate noise
             Meeting.searchInfo.isComposing = true
             Meeting.searchInfo.lastSearchText = text
             
-            -- 延迟5秒执行搜索，避免拼音干扰
             Meeting.searchInfo.timer = C_Timer.NewTimer(5, function()
                 if Meeting.searchInfo.lastSearchText == text then
                     Meeting.searchInfo.text = text
@@ -465,7 +474,7 @@ searchInput:SetScript("OnTextChanged", function()
                 end
             end)
         else
-            -- 纯英文、数字、符号，实时搜索
+            -- Pure English/digits/symbols: live search
             Meeting.searchInfo.text = text
             Meeting.searchInfo.isComposing = false
             Meeting.BrowserFrame:UpdateList(true)

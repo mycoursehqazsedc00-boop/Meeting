@@ -79,9 +79,18 @@ function Meeting.ClassToNumber(class)
     return classNumberMap[class]
 end
 
+Meeting._chatClassByName = Meeting._chatClassByName or {}
+
 function Meeting.GetClassRGBColor(class, unitname)
     local rgb = RAID_CLASS_COLORS[class]
     if not class or not rgb then
+        -- Cross-faction class lookup from ClassicAPI GetCurrentChatGUID() session cache
+        if unitname and Meeting._chatClassByName[unitname] then
+            local cachedCls = Meeting._chatClassByName[unitname]
+            if RAID_CLASS_COLORS[cachedCls] then
+                return RAID_CLASS_COLORS[cachedCls]
+            end
+        end
         -- Cross-faction class lookup via ClassicAPI C_PlayerCache (if installed)
         if unitname and C_PlayerCache and type(C_PlayerCache.GetPlayerInfoByName) == "function" then
             local _, englishClass = C_PlayerCache.GetPlayerInfoByName(unitname)

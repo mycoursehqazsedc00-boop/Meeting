@@ -108,6 +108,18 @@ end
 distinct = nil
 
 function Message.OnRecvFormChat(channel, playerName, message)
+    -- ClassicAPI: capture sender class from exact chat GUID (cross-faction)
+    if playerName and playerName ~= "" and Meeting._chatClassByName and not Meeting._chatClassByName[playerName]
+       and type(GetCurrentChatGUID) == "function" and type(GetPlayerInfoByGUID) == "function" then
+        local chatGuid = GetCurrentChatGUID()
+        if chatGuid then
+            local _, engClass = GetPlayerInfoByGUID(chatGuid)
+            if engClass and engClass ~= "" then
+                Meeting._chatClassByName[playerName] = engClass
+            end
+        end
+    end
+
     -- Quest link detection: |Hquest:id:level|h[name]|h
 	if string.find(message, "|Hquest:", 1, true) then
 		local questStart = string.find(message, "|Hquest:", 1, true)
@@ -124,6 +136,19 @@ function Message.OnRecvFormChat(channel, playerName, message)
 							"|Hquest:(%d+):(%d+)|h%[([^%]]*)%]|h"
 						)
 						if questID and questLevel and questName then
+							-- ClassicAPI: localize quest title on English clients via C_QuestLog
+							if C_QuestLog and type(C_QuestLog.GetTitleForQuestID) == "function"
+							   and string.sub(GetLocale(), 1, 2) == "en" then
+								local qidNum = tonumber(questID)
+								if qidNum then
+									local localizedTitle = C_QuestLog.GetTitleForQuestID(qidNum)
+									if localizedTitle and localizedTitle ~= "" then
+										questName = localizedTitle
+									elseif type(C_QuestLog.RequestLoadQuestByID) == "function" then
+										C_QuestLog.RequestLoadQuestByID(qidNum)
+									end
+								end
+							end
 							if Meeting.OnCreate then
 								Meeting:OnCreate(playerName, "QuestLink",
 									questName,
@@ -254,7 +279,7 @@ function Message.InvokeSyncActivityTimer()
     end
 
     syncTimer = C_Timer.NewTicker(60, function()
-        if Meeting.isAFK then
+        if (Meeting.IsAFK and Meeting.IsAFK()) or Meeting.isAFK then
             return
         end
         local activity = Meeting:FindActivity(Meeting.player)
