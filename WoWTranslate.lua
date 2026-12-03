@@ -225,13 +225,29 @@ function Meeting.WT.LookupCached(text)
         commentCache[text] = quick
         return quick
     end
+    -- Hub v2 fast-path: target-language-aware cache + KO/ES/EN glossaries
+    if type(WoWTranslate_LookupSync) == "function" then
+        local resolved, ok = WoWTranslate_LookupSync(text)
+        if ok and resolved and resolved ~= "" then
+            commentCache[text] = resolved
+            return resolved
+        end
+    end
     if WoWTranslate_CacheGet then
-        -- Unified cache key: check shared raw key first (hits WoWTranslate & DBB),
-        -- then fall back to legacy "meeting:" prefix from older SavedVariables.
-        local cached, found = WoWTranslate_CacheGet(text)
+        -- Unified cache key: check target-scoped key first, then raw key, then legacy "meeting:" prefix.
+        local key = (type(WoWTranslate_GetCacheKeyForTarget) == "function")
+            and WoWTranslate_GetCacheKeyForTarget(text) or text
+        local cached, found = WoWTranslate_CacheGet(key)
         if found then
             commentCache[text] = cached
             return cached
+        end
+        if key ~= text then
+            cached, found = WoWTranslate_CacheGet(text)
+            if found then
+                commentCache[text] = cached
+                return cached
+            end
         end
         cached, found = WoWTranslate_CacheGet("meeting:" .. text)
         if found then
@@ -288,21 +304,27 @@ local function PumpTranslateQueue()
             else
                 translateInFlight = translateInFlight + 1
                 local callbackFired = false
-                local ok = WoWTranslate_API.Translate(text, function(translation, err)
+                local onDone = function(translation, err)
                     callbackFired = true
                     translateInFlight = translateInFlight - 1
                     if translateInFlight < 0 then translateInFlight = 0 end
                     local result = text
                     if translation and translation ~= "" then
                         commentCache[text] = translation
-                        if WoWTranslate_CacheSave then
+                        if type(WoWTranslate_TranslateExternal) ~= "function" and WoWTranslate_CacheSave then
                             WoWTranslate_CacheSave(text, translation)
                         end
                         result = translation
                     end
                     FlushTranslateWaiters(text, result)
                     PumpTranslateQueue()
-                end, "zh", "LOW")
+                end
+                local ok
+                if type(WoWTranslate_TranslateExternal) == "function" then
+                    ok = WoWTranslate_TranslateExternal(text, onDone, "LOW")
+                else
+                    ok = WoWTranslate_API.Translate(text, onDone, "zh", "LOW")
+                end
                 if not ok then
                     if not callbackFired then
                         translateInFlight = translateInFlight - 1
@@ -519,8 +541,10 @@ local wtHubFrame = CreateFrame("Frame")
 wtHubFrame:RegisterEvent("PLAYER_LOGIN")
 wtHubFrame:SetScript("OnEvent", function()
     if type(WoWTranslate_RegisterCallback) ~= "function" then return end
-    WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated)
+    WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated, targetLang)
         if not rawText or rawText == "" or not translated or translated == "" then return end
+        local activeTarget = (WoWTranslateDB and WoWTranslateDB.incomingToLang) or "en"
+        if targetLang and targetLang ~= activeTarget then return end
         commentCache[rawText] = translated
         if translatePendingByText[rawText] then
             FlushTranslateWaiters(rawText, translated)
