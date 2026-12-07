@@ -7,9 +7,9 @@
 | Mod / Addon | Purpose in this addon | Required? |
 |---|---|---|
 | **[ClassicAPI](https://github.com/brues-code/ClassicAPI)** | Uses `C_PlayerCache.GetPlayerInfoByName`, `GetCurrentChatGUID`, and `GetPlayerInfoByGUID` for cross-faction class colors; `C_QuestLog.GetTitleForQuestID` for English quest-link localization; `IsInIMECompositionMode()` for instant search input; and `FlashClientIcon(true)` + `IsChatAFK()` for applicant alerts. Falls back cleanly when absent. | Optional |
-| **UnitXP SP3** | Calls `UnitXP("notify", "taskbarIcon")` (5s cooldown) when a new applicant applies to your group while alt-tabbed. | Optional |
-| **WoWTranslate** (Hub v3 fork) | Uses single-pass `WoWTranslate_ResolveOrQueue`, `WoWTranslate_LookupSync`, `WoWTranslate_ReconstructMessage`, `"LOW"` priority queue with `dedup_attached` callback fan-out, and `ON_TRANSLATED` push updates. | Optional |
-| **DifficultBulletinBoard (DBB2)** | Shared Blacklist / Block Words synergy (`DBB2.api.IsMessageBlacklisted`) and `Meeting.QuickApply(leaderName)` bridge (`Alt+Click` a leader in DBB2 to open Meeting's Apply prompt directly). | Optional |
+| **[UnitXP SP3](https://codeberg.org/konaka/UnitXP_SP3)** | Calls `UnitXP("notify", "taskbarIcon")` (5s cooldown) when a new applicant applies to your group while alt-tabbed. | Optional |
+| **[WoWTranslate](https://github.com/mycoursehqazsedc00-boop/WoWTranslate)** (Hub v3 fork) | Uses single-pass `WoWTranslate_ResolveOrQueue`, `WoWTranslate_LookupSync`, `WoWTranslate_ReconstructMessage`, `"LOW"` priority queue with `dedup_attached` callback fan-out, and `ON_TRANSLATED` push updates. | Optional |
+| **[DifficultBulletinBoard (DBB2)](https://github.com/mycoursehqazsedc00-boop/DifficultBulletinBoard)** | Shared Blacklist / Block Words synergy (`DBB2.api.IsMessageBlacklisted`) and `Meeting.QuickApply(leaderName)` bridge (`Alt+Click` a leader in DBB2 to open Meeting's Apply prompt directly). | Optional |
 
 No other client DLL mods (SuperWoW, Nampower, VanillaHelpers, WeirdUtils) are required or called by this addon. Runs on strict Vanilla **Lua 5.0** (`## Interface: 11200`).
 
