@@ -520,57 +520,155 @@ function Meeting:Toggle()
     end
 end
 
-function Meeting:FindActivity(creator)
-    local index = -1
-    for i, item in ipairs(Meeting.activities) do
-        if item.unitname == creator then
-            index = i
+-- O(1) hash indices & shared metatable for activities
+Meeting.activitiesByCreator = Meeting.activitiesByCreator or {}
+Meeting.activitiesByComment = Meeting.activitiesByComment or {}
+
+local function RegisterActivityComment(comment, item)
+    if not comment or comment == "" or not item then return end
+    local bucket = Meeting.activitiesByComment[comment]
+    if not bucket then
+        Meeting.activitiesByComment[comment] = { item }
+    else
+        for i = 1, table.getn(bucket) do
+            if bucket[i] == item then return end
+        end
+        table.insert(bucket, item)
+    end
+end
+
+local function UnregisterActivityComment(comment, item)
+    if not comment or comment == "" or not item then return end
+    local bucket = Meeting.activitiesByComment[comment]
+    if not bucket then return end
+    for i = table.getn(bucket), 1, -1 do
+        if bucket[i] == item then
+            table.remove(bucket, i)
             break
         end
     end
-    if index ~= -1 then
-        return Meeting.activities[index], index
-    else
-        return nil
+    if table.getn(bucket) == 0 then
+        Meeting.activitiesByComment[comment] = nil
     end
+end
+
+local ActivityMethods = {}
+function ActivityMethods:IsChat()
+    return self.category == "CHAT"
+end
+function ActivityMethods:GetClassMap()
+    return Meeting.DecodeGroupClass(self.classnum)
+end
+local ACTIVITY_MT = { __index = ActivityMethods }
+
+local function CompareActivities(a, b)
+    local aChat = a:IsChat()
+    local bChat = b:IsChat()
+    if aChat and not bChat then
+        return false
+    elseif not aChat and bChat then
+        return true
+    else
+        return a.updated > b.updated
+    end
+end
+
+-- Coalesced UI refresh scheduler (0.15s debounce) to prevent sort/redraw storms on chat bursts
+local _uiDirtySort = false
+local _uiRefreshPending = false
+local _uiRefreshElapsed = 0
+local _uiRefreshFrame = CreateFrame("Frame")
+_uiRefreshFrame:Hide()
+_uiRefreshFrame:SetScript("OnUpdate", function()
+    _uiRefreshElapsed = _uiRefreshElapsed + (arg1 or 0)
+    if _uiRefreshElapsed < 0.15 then return end
+    _uiRefreshElapsed = 0
+    _uiRefreshPending = false
+    _uiRefreshFrame:Hide()
+    if _uiDirtySort then
+        _uiDirtySort = false
+        if table.getn(Meeting.activities) > 1 then
+            table.sort(Meeting.activities, CompareActivities)
+        end
+    end
+    if Meeting.FloatFrame and Meeting.FloatFrame.Update then
+        Meeting.FloatFrame.Update()
+    end
+    if Meeting.CreatorFrame and Meeting.CreatorFrame.UpdateActivity then
+        Meeting.CreatorFrame.UpdateActivity()
+    end
+    if Meeting.BrowserFrame and Meeting.BrowserFrame:IsShown() and Meeting.BrowserFrame.UpdateList then
+        Meeting.BrowserFrame:UpdateList()
+    end
+end)
+
+function Meeting.ScheduleUIUpdate(needSort)
+    if needSort then _uiDirtySort = true end
+    if not _uiRefreshPending then
+        _uiRefreshPending = true
+        _uiRefreshElapsed = 0
+        _uiRefreshFrame:Show()
+    end
+end
+
+function Meeting:FindActivity(creator)
+    if not creator then return nil end
+    local item = Meeting.activitiesByCreator[creator]
+    if item then
+        return item
+    end
+    for i, a in ipairs(Meeting.activities) do
+        if a.unitname == creator then
+            Meeting.activitiesByCreator[creator] = a
+            return a
+        end
+    end
+    return nil
 end
 
 function Meeting:DeleteActivity(id)
-    local index = -1
+    if not id then return nil end
+    local cached = Meeting.activitiesByCreator[id]
+    Meeting.activitiesByCreator[id] = nil
+    if cached and cached.comment then
+        UnregisterActivityComment(cached.comment, cached)
+    end
     for i, item in ipairs(Meeting.activities) do
         if item.unitname == id then
-            index = i
-            break
+            table.remove(Meeting.activities, i)
+            return item
         end
     end
-    if index ~= -1 then
-        local activity = Meeting.activities[index]
-        table.remove(Meeting.activities, index)
-        return activity
-    end
+    return cached
 end
 
-function Meeting:OnCreate(id, code, comment, level, class, members, hc, classnum, faction)
-    -- 检查屏蔽词
-    if Meeting.CheckBlockWords(id, id) or Meeting.CheckBlockWords(id, comment) then
-        return  -- 如果包含屏蔽词，不创建活动
+function Meeting:OnCreate(id, code, comment, level, class, members, hc, classnum, faction, skipBlockCheck)
+    if not skipBlockCheck then
+        if Meeting.CheckBlockWords(id, id) or Meeting.CheckBlockWords(id, comment) then
+            return
+        end
     end
 
     if not id or id == "" or not code or code == "" then
         return
     end
-    local item, index = Meeting:FindActivity(id)
-    local code = Meeting.GetActivityInfo(code).key
-    local class = Meeting.NumberToClass(tonumber(class) or 0)
-    local classColor = Meeting.GetClassRGBColor(class, id)
+    local item = Meeting:FindActivity(id)
+    local resolvedCode = Meeting.GetActivityInfo(code).key
+    local resolvedClass = Meeting.NumberToClass(tonumber(class) or 0)
+    local classColor = Meeting.GetClassRGBColor(resolvedClass, id)
     local numLevel = tonumber(level) or 0
     local numMembers = tonumber(members) or 0
+    local lowerComment = comment and string.lower(comment) or ""
     if item then
-        item.category = Meeting.GetActivityCategory(code).key
-        item.code = code
+        if item.comment then
+            UnregisterActivityComment(item.comment, item)
+        end
+        item.category = Meeting.GetActivityCategory(resolvedCode).key
+        item.code = resolvedCode
         item.comment = comment
+        item._commentLower = lowerComment
         item.level = numLevel
-        item.class = class
+        item.class = resolvedClass
         item.members = numMembers
         item.isHC = hc == "1"
         item.updated = time()
@@ -581,15 +679,27 @@ function Meeting:OnCreate(id, code, comment, level, class, members, hc, classnum
         if faction then
             item.faction = faction
         end
-        table.remove(Meeting.activities, index)
+        RegisterActivityComment(comment, item)
+        -- Move existing item to front only when needed, deferring full sort to coalesced timer
+        for i = 1, table.getn(Meeting.activities) do
+            if Meeting.activities[i] == item then
+                if i > 1 then
+                    table.remove(Meeting.activities, i)
+                    table.insert(Meeting.activities, 1, item)
+                end
+                break
+            end
+        end
     else
-        item = {
+        item = setmetatable({
             unitname = id,
-            category = Meeting.GetActivityCategory(code).key,
-            code = code,
+            _unitLower = string.lower(id),
+            category = Meeting.GetActivityCategory(resolvedCode).key,
+            code = resolvedCode,
             comment = comment,
+            _commentLower = lowerComment,
             level = numLevel,
-            class = class,
+            class = resolvedClass,
             members = numMembers,
             isHC = hc == "1",
             updated = time(),
@@ -597,13 +707,10 @@ function Meeting:OnCreate(id, code, comment, level, class, members, hc, classnum
             classnum = classnum,
             faction = faction,
             classColor = classColor,
-            IsChat = function(self)
-                return self.category == "CHAT"
-            end,
-            GetClassMap = function(self)
-                return Meeting.DecodeGroupClass(self.classnum)
-            end
-        }
+        }, ACTIVITY_MT)
+        Meeting.activitiesByCreator[id] = item
+        RegisterActivityComment(comment, item)
+        table.insert(Meeting.activities, 1, item)
     end
 
     for _, member in ipairs(Meeting.members) do
@@ -613,22 +720,7 @@ function Meeting:OnCreate(id, code, comment, level, class, members, hc, classnum
         end
     end
 
-    table.insert(Meeting.activities, 1, item)
-    if item:IsChat() and table.getn(Meeting.activities) > 1 then
-        table.sort(Meeting.activities, function(a, b)
-            if a:IsChat() and not b:IsChat() then
-                return false
-            elseif not a:IsChat() and b:IsChat() then
-                return true
-            else
-                return a.updated > b.updated
-            end
-        end)
-    end
-
-    Meeting.FloatFrame.Update()
-    Meeting.CreatorFrame.UpdateActivity()
-    Meeting.BrowserFrame:UpdateList()
+    Meeting.ScheduleUIUpdate(item:IsChat())
 end
 
 function Meeting:OnRequest(name, id, level, class, score, comment, role)
@@ -696,13 +788,20 @@ function Meeting:OnDecline(id, name)
 end
 
 function Meeting:OnMembers(id, members, classnum)
-    local activity, index = Meeting:FindActivity(id)
+    local activity = Meeting:FindActivity(id)
     if activity then
         activity.members = tonumber(members)
         activity.classnum = classnum
-        table.remove(Meeting.activities, index)
-        table.insert(Meeting.activities, 1, activity)
-        Meeting.BrowserFrame:UpdateList()
+        for i = 1, table.getn(Meeting.activities) do
+            if Meeting.activities[i] == activity then
+                if i > 1 then
+                    table.remove(Meeting.activities, i)
+                    table.insert(Meeting.activities, 1, activity)
+                end
+                break
+            end
+        end
+        Meeting.ScheduleUIUpdate(false)
     end
 end
 
@@ -796,6 +895,10 @@ C_Timer.NewTicker(5, function()
 
         if rm then
             update = true
+            if Meeting.activitiesByCreator[activity.unitname] == activity then
+                Meeting.activitiesByCreator[activity.unitname] = nil
+            end
+            UnregisterActivityComment(activity.comment, activity)
             table.remove(Meeting.activities, index)
             if Meeting.joinedActivity and Meeting.joinedActivity.unitname == activity.unitname then
                 Meeting.joinedActivity = nil
@@ -823,7 +926,11 @@ function Meeting:ReFilterActivities()
             -- 检查队长名字和活动说明是否包含屏蔽词
             if Meeting.CheckBlockWords(activity.unitname, activity.unitname) or 
                Meeting.CheckBlockWords(activity.unitname, activity.comment) then
-                -- 从列表中移除
+                -- Remove from list and O(1) indices
+                if Meeting.activitiesByCreator[activity.unitname] == activity then
+                    Meeting.activitiesByCreator[activity.unitname] = nil
+                end
+                UnregisterActivityComment(activity.comment, activity)
                 table.remove(Meeting.activities, i)
                 needUpdate = true
                 

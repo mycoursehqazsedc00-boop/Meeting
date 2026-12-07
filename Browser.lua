@@ -72,76 +72,88 @@ Meeting.searchInfo.category = ""
 Meeting.searchInfo.code = ""
 local matchs = {}
 local nomatchs = {}
-local cachedMatchSignature = nil
+local cachedCat = nil
+local cachedCode = nil
+local cachedCodesSnap = {}
+local cachedCodesCount = -1
 
-local function ComputeCodesSignature()
-    local keys = {}
-    for k, v in pairs(Meeting.searchInfo.codes) do
-        if v then table.insert(keys, k) end
+-- Zero-alloc cache-hit check for SetMathcKeyWords (pre-lowercases all keywords once)
+local function IsCodesUnchanged(codes)
+    local count = 0
+    for k, v in pairs(codes) do
+        if v then
+            if not cachedCodesSnap[k] then return false end
+            count = count + 1
+        end
     end
-    table.sort(keys)
-    return table.concat(keys, ",")
+    return count == cachedCodesCount
 end
--- 修改 SetMathcKeyWords 函数支持跨类别多选 by 武藤纯子酱 2025.9.22
+
 function SetMathcKeyWords()
-    local signature = Meeting.searchInfo.category .. "\1" .. Meeting.searchInfo.code .. "\1" .. ComputeCodesSignature()
-    if signature == cachedMatchSignature then
-        return matchs, nomatchs
+    local sInfo = Meeting.searchInfo
+    local cat = sInfo.category
+    local code = sInfo.code
+    local codes = sInfo.codes
+
+    if cat == cachedCat and code == cachedCode then
+        if not next(codes) then
+            if cachedCodesCount == 0 then
+                return matchs, nomatchs
+            end
+        elseif IsCodesUnchanged(codes) then
+            return matchs, nomatchs
+        end
     end
-    cachedMatchSignature = signature
+
+    cachedCat = cat
+    cachedCode = code
+    cachedCodesSnap = {}
+    cachedCodesCount = 0
+    for k, v in pairs(codes) do
+        if v then
+            cachedCodesSnap[k] = true
+            cachedCodesCount = cachedCodesCount + 1
+        end
+    end
 
     matchs = {}
-    nomatchs = {}  -- 存储排除关键词
-    
-    -- 添加任务链接匹配条件
-    if Meeting.searchInfo.code == "QuestLink" then
+    nomatchs = {}
+
+    if code == "QuestLink" then
         table.insert(matchs, "|hquest:")
         return matchs, nomatchs
     end
-    
-    -- 处理多选情况 - 支持跨类别选择
-    if next(Meeting.searchInfo.codes) then
-        -- 遍历所有选中的活动代码
-        for activityKey, isSelected in pairs(Meeting.searchInfo.codes) do
-            if isSelected then
-                -- 在所有类别中查找匹配的活动
-                for _, category in ipairs(Meeting.Categories) do
-                    for _, activity in ipairs(category.children) do
-                        if activity.key == activityKey then
-                            -- 添加匹配关键词
-                            if activity.match then
-                                for _, match in ipairs(activity.match) do
-                                    table.insert(matchs, match)
-                                end
-                            end
-                            
-                            -- 添加排除关键词
-                            if activity.nomatch then
-                                for _, nomatch in ipairs(activity.nomatch) do
-                                    table.insert(nomatchs, nomatch)
-                                end
-                            end
-                            break
-                        end
+
+    if cachedCodesCount > 0 then
+        for activityKey in pairs(cachedCodesSnap) do
+            local info = Meeting.GetActivityInfo(activityKey)
+            if info then
+                if info.match then
+                    for i = 1, table.getn(info.match) do
+                        table.insert(matchs, string.lower(info.match[i]))
+                    end
+                end
+                if info.nomatch then
+                    for i = 1, table.getn(info.nomatch) do
+                        table.insert(nomatchs, string.lower(info.nomatch[i]))
                     end
                 end
             end
         end
-    elseif Meeting.searchInfo.code ~= "" then
-        -- 单个选择的情况
-        local info = Meeting.GetActivityInfo(Meeting.searchInfo.code)
+    elseif code ~= "" then
+        local info = Meeting.GetActivityInfo(code)
         if info.match then
-            for _, v in ipairs(info.match) do
-                table.insert(matchs, v)
+            for i = 1, table.getn(info.match) do
+                table.insert(matchs, string.lower(info.match[i]))
             end
         end
         if info.nomatch then
-            for _, v in ipairs(info.nomatch) do
-                table.insert(nomatchs, v)
+            for i = 1, table.getn(info.nomatch) do
+                table.insert(nomatchs, string.lower(info.nomatch[i]))
             end
         end
     end
-    
+
     return matchs, nomatchs
 end
 -- 修改菜单选项创建逻辑，添加全部选项 by 武藤纯子酱 2025.9.22
@@ -1491,6 +1503,68 @@ local function ReloadCell(frame, activity)
 end
 
 local activities = {}
+local activitiesCount = 0
+
+local function MatchSearchFilter(activity, sInfo, hasCodes)
+    if hasCodes then
+        return sInfo.codes[activity.code] or false
+    elseif sInfo.code ~= "" then
+        return sInfo.code == activity.code
+    elseif sInfo.category ~= "" then
+        return sInfo.category == activity.category
+    end
+    return true
+end
+
+local function MatchChatKeywords(activity, matchList, nomatchList, matchCount, nomatchCount)
+    local lower = activity._commentLower
+    if not lower then
+        if not activity.comment then return false end
+        lower = string.lower(activity.comment)
+        activity._commentLower = lower
+    end
+    for i = 1, nomatchCount do
+        if string.find(lower, nomatchList[i], 1, true) then
+            return false
+        end
+    end
+    for i = 1, matchCount do
+        if string.find(lower, matchList[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function MatchTextSearch(activity, searchText)
+    if searchText == "" then
+        return true
+    end
+    local cLower = activity._commentLower or (activity.comment and string.lower(activity.comment))
+    if cLower and string.find(cLower, searchText, 1, true) then
+        return true
+    end
+    local uLower = activity._unitLower or (activity.unitname and string.lower(activity.unitname))
+    if uLower and string.find(uLower, searchText, 1, true) then
+        return true
+    end
+    local activityInfo = Meeting.GetActivityInfo(activity.code)
+    if activityInfo and activityInfo.name then
+        local nLower = activityInfo._nameLower
+        if not nLower then
+            nLower = string.lower(activityInfo.name)
+            activityInfo._nameLower = nLower
+        end
+        if string.find(nLower, searchText, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function ReloadActivityCell(frame, index)
+    ReloadCell(frame, activities[index])
+end
 
 function Meeting.BrowserFrame:UpdateList(force, scroll)
     if not Meeting.MainFrame:IsShown() or not Meeting.BrowserFrame:IsShown() then
@@ -1504,122 +1578,39 @@ function Meeting.BrowserFrame:UpdateList(force, scroll)
             end
         end
         Meeting.GUI.ApplyButtonType(refreshButton, Meeting.GUI.BUTTON_TYPE.SUCCESS)
-        activities = {}
-        
-        -- 修改搜索逻辑，移除类别限制
-        local function search(activity)
-            -- 如果有多选，使用多选逻辑
-            if next(Meeting.searchInfo.codes) then
-                return Meeting.searchInfo.codes[activity.code] or false
-            -- 如果有单个选择
-            elseif Meeting.searchInfo.code ~= "" then
-                return Meeting.searchInfo.code == activity.code
-            -- 如果选择了类别但没有选择具体活动
-            elseif Meeting.searchInfo.category ~= "" then
-                return Meeting.searchInfo.category == activity.category
-            -- 全部显示
-            else
-                return true
-            end
+        -- Reuse table instead of allocating a new one every refresh
+        for i = 1, activitiesCount do
+            activities[i] = nil
         end
-        
-        -- 修改匹配逻辑，添加排除检查
-        local function match(activity, matchs, nomatchs)
-			if not activity or not activity.comment then return false end
-		
-            local lower = string.lower(activity.comment)
-            
-			if not lower then return false end
-			
-            -- 先检查排除关键词
-            for _, nomatch in ipairs(nomatchs) do
-                if string.find(lower, nomatch) then
-                    return false  -- 如果包含排除关键词，不匹配
-                end
-            end
-            
-            -- 再检查匹配关键词
-            for _, match in ipairs(matchs) do
-                if string.find(lower, match) then
-                    return true
-                end
-            end
-            
-            return false
-        end
-        
-        -- 添加搜索文本过滤函数 by 武藤纯子酱 2025.9.24
-        local function textSearch(activity)
-            if Meeting.searchInfo.text == "" then
-                return true  -- 没有搜索文本，显示所有
-            end
-            
-            -- 在活动说明中搜索
-            local commentMatch = activity.comment and 
-                                string.find(string.lower(activity.comment), Meeting.searchInfo.text, 1, true)
-            
-            -- 在队长名字中搜索
-            local leaderMatch = activity.unitname and 
-                               string.find(string.lower(activity.unitname), Meeting.searchInfo.text, 1, true)
-            
-            -- 在活动名称中搜索
-            local activityInfo = Meeting.GetActivityInfo(activity.code)
-            local activityNameMatch = activityInfo and activityInfo.name and
-                                     string.find(string.lower(activityInfo.name), Meeting.searchInfo.text, 1, true)
-            
-            return commentMatch or leaderMatch or activityNameMatch
-        end
-        
-        -- 获取匹配和排除关键词
-        local matchs, nomatchs = SetMathcKeyWords()
-        
-        local function matchActivity(activity)
-            return match(activity, matchs, nomatchs)
-        end
-        
-        for _, activity in ipairs(Meeting.activities) do
-			-- 添加屏蔽词检查
-			local shouldShow = true
-			
-			-- 检查队长名字中的屏蔽词
-			if Meeting.CheckBlockWords(activity.unitname, activity.unitname) then
-				shouldShow = false
-			end
-			
-			-- 检查活动说明中的屏蔽词
-			if shouldShow and Meeting.CheckBlockWords(activity.unitname, activity.comment) then
-				shouldShow = false
-			end
+        activitiesCount = 0
 
-			if shouldShow then
-				if activity:IsChat() then
-					-- 聊天活动的特殊处理
-					if next(Meeting.searchInfo.codes) or Meeting.searchInfo.code ~= "" then
-						if matchActivity(activity) and textSearch(activity) then  -- 添加搜索过滤
-							table.insert(activities, activity)
-						end
-					else
-						if search(activity) and textSearch(activity) then  -- 添加搜索过滤
-							table.insert(activities, activity)
-						end
-					end
-				else
-					-- 普通活动的处理
-					if search(activity) and textSearch(activity) then  -- 添加搜索过滤
-						table.insert(activities, activity)
-					end
-				end
-			end
+        local sInfo = Meeting.searchInfo
+        local hasCodes = next(sInfo.codes) ~= nil
+        local hasCodeFilter = hasCodes or sInfo.code ~= ""
+        local searchText = sInfo.text or ""
+        local matchList, nomatchList = SetMathcKeyWords()
+        local matchCount = table.getn(matchList)
+        local nomatchCount = table.getn(nomatchList)
+
+        local allActivities = Meeting.activities
+        local total = table.getn(allActivities)
+        for i = 1, total do
+            local activity = allActivities[i]
+            if activity then
+                local pass
+                if activity:IsChat() and hasCodeFilter then
+                    pass = MatchChatKeywords(activity, matchList, nomatchList, matchCount, nomatchCount)
+                else
+                    pass = MatchSearchFilter(activity, sInfo, hasCodes)
+                end
+                if pass and MatchTextSearch(activity, searchText) then
+                    activitiesCount = activitiesCount + 1
+                    activities[activitiesCount] = activity
+                end
+            end
         end
     end
-    activityListFrame:Reload(table.getn(activities), function(frame, index)
-        ReloadCell(frame, activities[index])
-    end)
-    
-    -- 更新搜索结果显示 by 武藤纯子酱 2025.9.24
-    if Meeting.searchInfo.text ~= "" then
-        -- keep active search input untouched
-    end
+    activityListFrame:Reload(activitiesCount, ReloadActivityCell)
 end
 
 activityListFrame.OnScroll = Meeting.BrowserFrame.UpdateList

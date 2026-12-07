@@ -1,5 +1,14 @@
 local Message = {}
 
+local strlower = string.lower
+local strupper = string.upper
+local strfind  = string.find
+local strsub   = string.sub
+local strbyte  = string.byte
+local strlen   = string.len
+local tinsert  = table.insert
+local tgetn    = table.getn
+
 Meeting.Message = Message
 Meeting.blockWords = MEETING_DB.blockWords -- 新增读取配置文件中的屏蔽关键词 by 武藤纯子酱 2025.12.30
 local EVENTS = {
@@ -11,7 +20,36 @@ local EVENTS = {
     VERSION = "V",
 }
 
-local function CheckBlockWords(playerName, message, skipDBB)
+-- Cached pre-lowercased blockWords list (avoids re-lowercasing every word on every chat message)
+local cachedBlockLower = {}
+local cachedBlockCount = -1
+local cachedBlockFirst = nil
+local cachedBlockLast  = nil
+
+local function GetLowerBlockWords()
+    local bw = Meeting.blockWords
+    if not bw then return nil, 0 end
+    local n = tgetn(bw)
+    if n == 0 then return nil, 0 end
+    if n ~= cachedBlockCount or bw[1] ~= cachedBlockFirst or bw[n] ~= cachedBlockLast then
+        cachedBlockLower = {}
+        local outN = 0
+        for i = 1, n do
+            local w = bw[i]
+            if w and w ~= "" then
+                outN = outN + 1
+                cachedBlockLower[outN] = strlower(w)
+            end
+        end
+        cachedBlockCount = n
+        cachedBlockFirst = bw[1]
+        cachedBlockLast  = bw[n]
+        cachedBlockLower.n = outN
+    end
+    return cachedBlockLower, cachedBlockLower.n or 0
+end
+
+local function CheckBlockWords(playerName, message, skipDBB, preLowerMessage)
     -- Never block self
     if playerName == Meeting.player then
         return false
@@ -22,15 +60,13 @@ local function CheckBlockWords(playerName, message, skipDBB)
         return false
     end
     
-    -- Check Meeting block words
-    if Meeting.blockWords and table.getn(Meeting.blockWords) > 0 then
-        local lowerMessage = string.lower(message)
-        for _, word in ipairs(Meeting.blockWords) do
-            if word and word ~= "" then
-                local lowerWord = string.lower(word)
-                if string.find(lowerMessage, lowerWord, 1, true) then
-                    return true
-                end
+    -- Check Meeting block words (pre-lowercased)
+    local bwLower, bwCount = GetLowerBlockWords()
+    if bwCount > 0 then
+        local lowerMessage = preLowerMessage or strlower(message)
+        for i = 1, bwCount do
+            if strfind(lowerMessage, bwLower[i], 1, true) then
+                return true
             end
         end
     end
@@ -84,28 +120,87 @@ function Message.OnRecv(playerName, data)
     end
 end
 
-local matchText = {}
-for _, category in ipairs(Meeting.Categories) do
-    for _, value in ipairs(category.children) do
-        if value.match then
-            for _, match in ipairs(value.match) do
-                table.insert(matchText, string.lower(match))
+-- O(textLen) Integer UTF-8 Prefix Bucket Index for ~180+ Meeting activity keywords
+-- Replaces ~180 linear string.find calls per non-matching World/China/LFG/HC message.
+local function GetLeadUTF8Key(s, pos)
+    local b1 = strbyte(s, pos)
+    if not b1 then return nil, 1 end
+    if b1 < 128 then
+        return b1, 1
+    elseif b1 >= 224 and b1 <= 239 then
+        local b2 = strbyte(s, pos + 1) or 0
+        local b3 = strbyte(s, pos + 2) or 0
+        return (b1 * 65536) + (b2 * 256) + b3, 3
+    elseif b1 >= 194 and b1 <= 223 then
+        local b2 = strbyte(s, pos + 1) or 0
+        return (b1 * 256) + b2, 2
+    elseif b1 >= 240 then
+        local b2 = strbyte(s, pos + 1) or 0
+        local b3 = strbyte(s, pos + 2) or 0
+        local b4 = strbyte(s, pos + 3) or 0
+        return ((b1 * 256 + b2) * 256 + b3) * 256 + b4, 4
+    end
+    return b1, 1
+end
+
+local matchBuckets = {}
+do
+    local distinct = {}
+    for _, category in ipairs(Meeting.Categories) do
+        for _, value in ipairs(category.children) do
+            if value.match then
+                for _, match in ipairs(value.match) do
+                    local lk = strlower(match)
+                    if lk ~= "" and not distinct[lk] then
+                        distinct[lk] = true
+                        local klen = strlen(lk)
+                        local bKey, clen = GetLeadUTF8Key(lk, 1)
+                        local bucket = matchBuckets[bKey]
+                        if not bucket then
+                            bucket = { minLen = klen, n = 0 }
+                            matchBuckets[bKey] = bucket
+                        elseif klen < bucket.minLen then
+                            bucket.minLen = klen
+                        end
+                        local n = bucket.n + 1
+                        bucket.n = n
+                        bucket[n] = {
+                            key      = lk,
+                            keyLen   = klen,
+                            leadLen  = clen,
+                            nextByte = (klen > clen) and strbyte(lk, clen + 1) or nil,
+                            lastByte = strbyte(lk, klen),
+                        }
+                    end
+                end
             end
         end
     end
 end
 
-local distinct = {}
-for _, v in ipairs(matchText) do
-    if not distinct[v] then
-        distinct[v] = true
+local function MatchesAnyActivityKeyword(lowerMessage)
+    local msgLen = strlen(lowerMessage)
+    local pos = 1
+    while pos <= msgLen do
+        local bKey, clen = GetLeadUTF8Key(lowerMessage, pos)
+        local bucket = matchBuckets[bKey]
+        local remLen = msgLen - pos + 1
+        if bucket and remLen >= bucket.minLen then
+            local nextB = (remLen > clen) and strbyte(lowerMessage, pos + clen) or nil
+            for i = 1, bucket.n do
+                local e = bucket[i]
+                local endPos = pos + e.keyLen - 1
+                if endPos <= msgLen and (not e.nextByte or nextB == e.nextByte) and strbyte(lowerMessage, endPos) == e.lastByte then
+                    if e.keyLen == e.leadLen or strsub(lowerMessage, pos, endPos) == e.key then
+                        return true
+                    end
+                end
+            end
+        end
+        pos = pos + clen
     end
+    return false
 end
-matchText = {}
-for k, _ in pairs(distinct) do
-    table.insert(matchText, k)
-end
-distinct = nil
 
 function Message.OnRecvFormChat(channel, playerName, message)
     -- ClassicAPI: capture sender class from exact chat GUID (cross-faction)
@@ -120,97 +215,89 @@ function Message.OnRecvFormChat(channel, playerName, message)
         end
     end
 
-    -- Quest link detection: |Hquest:id:level|h[name]|h
-	if string.find(message, "|Hquest:", 1, true) then
-		local questStart = string.find(message, "|Hquest:", 1, true)
-		if questStart then
-			local bracketStart = string.find(message, "[", questStart, true)
-			if bracketStart then
-				local bracketEnd = string.find(message, "]", bracketStart, true)
-				if bracketEnd then
-					local pipeHStart = string.find(message, "|h", bracketEnd, true)
-					if pipeHStart then
-						local linkPart = string.sub(message, questStart, pipeHStart + 1)
-						local _, _, questID, questLevel, questName = string.find(
-							linkPart,
-							"|Hquest:(%d+):(%d+)|h%[([^%]]*)%]|h"
-						)
-						if questID and questLevel and questName then
-							-- ClassicAPI: localize quest title on English clients via C_QuestLog
-							if C_QuestLog and type(C_QuestLog.GetTitleForQuestID) == "function"
-							   and string.sub(GetLocale(), 1, 2) == "en" then
-								local qidNum = tonumber(questID)
-								if qidNum then
-									local localizedTitle = C_QuestLog.GetTitleForQuestID(qidNum)
-									if localizedTitle and localizedTitle ~= "" then
-										questName = localizedTitle
-									elseif type(C_QuestLog.RequestLoadQuestByID) == "function" then
-										C_QuestLog.RequestLoadQuestByID(qidNum)
-									end
-								end
-							end
-							if Meeting.OnCreate then
-								Meeting:OnCreate(playerName, "QuestLink",
-									questName,
-									questLevel,
-									"0",
-									"0",
-									"0",
-									nil
-								)
-							end
-							return
-						end
-					end
-				end
-			end
-		end
-	end
+    -- Quest link detection: |Hquest:id:level|h[name]|h (single find)
+    local questStart = strfind(message, "|Hquest:", 1, true)
+    if questStart then
+        local bracketStart = strfind(message, "[", questStart, true)
+        if bracketStart then
+            local bracketEnd = strfind(message, "]", bracketStart, true)
+            if bracketEnd then
+                local pipeHStart = strfind(message, "|h", bracketEnd, true)
+                if pipeHStart then
+                    local linkPart = strsub(message, questStart, pipeHStart + 1)
+                    local _, _, questID, questLevel, questName = strfind(
+                        linkPart,
+                        "|Hquest:(%d+):(%d+)|h%[([^%]]*)%]|h"
+                    )
+                    if questID and questLevel and questName then
+                        if C_QuestLog and type(C_QuestLog.GetTitleForQuestID) == "function"
+                           and strsub(GetLocale(), 1, 2) == "en" then
+                            local qidNum = tonumber(questID)
+                            if qidNum then
+                                local localizedTitle = C_QuestLog.GetTitleForQuestID(qidNum)
+                                if localizedTitle and localizedTitle ~= "" then
+                                    questName = localizedTitle
+                                elseif type(C_QuestLog.RequestLoadQuestByID) == "function" then
+                                    C_QuestLog.RequestLoadQuestByID(qidNum)
+                                end
+                            end
+                        end
+                        if Meeting.OnCreate then
+                            Meeting:OnCreate(playerName, "QuestLink",
+                                questName,
+                                questLevel,
+                                "0",
+                                "0",
+                                "0",
+                                nil
+                            )
+                        end
+                        return
+                    end
+                end
+            end
+        end
+    end
 
     local activity = Meeting.FindActivity and Meeting:FindActivity(playerName)
     if activity and activity.IsChat and not activity:IsChat() then
         return
     end
-    local lowerMessage = string.lower(message)
-    if string.find(lowerMessage, "求组", 1, true) or string.find(lowerMessage, "lfg", 1, true) then
+    local lowerMessage = strlower(message)
+    if strfind(lowerMessage, "求组", 1, true) or strfind(lowerMessage, "lfg", 1, true) then
         return
     end
-    if CheckBlockWords(playerName, message) then
+    if CheckBlockWords(playerName, message, false, lowerMessage) then
         return
     end
     
-    -- 获取当前的多选状态和排除关键词
+    -- Get cached pre-lowercased filter keywords (zero alloc on cache hit)
     local matchs, nomatchs = SetMathcKeyWords()
-    
-    -- 如果没有选择任何活动类型，或者选择了"全部"，则匹配所有
     local shouldMatchAll = Meeting.searchInfo.category == "" or 
                           (Meeting.searchInfo.category ~= "" and Meeting.searchInfo.code == "" and not next(Meeting.searchInfo.codes))
     
-    -- 先检查排除关键词
-    for _, nomatch in ipairs(nomatchs) do
-        if string.find(lowerMessage, string.lower(nomatch), 1, true) then
-            return  -- 如果包含排除关键词，不创建活动
+    local nomatchCount = tgetn(nomatchs)
+    for i = 1, nomatchCount do
+        if strfind(lowerMessage, nomatchs[i], 1, true) then
+            return
         end
     end
     
-    -- 如果选择了"全部"或者没有选择任何过滤条件，使用原来的匹配逻辑
     if shouldMatchAll then
-        for _, v in ipairs(matchText) do
-            if string.find(lowerMessage, v, 1, true) then
-                if Meeting.OnCreate then
-                    Meeting:OnCreate(playerName, string.upper(channel), message, "0", "0", "0",
-                        channel == "hardcore" and "1" or "0")
-                end
-                return
+        if MatchesAnyActivityKeyword(lowerMessage) then
+            if Meeting.OnCreate then
+                Meeting:OnCreate(playerName, strupper(channel), message, "0", "0", "0",
+                    channel == "hardcore" and "1" or "0", nil, nil, true)
             end
+            return
         end
     else
-        -- 多选状态下的匹配逻辑
-        for _, match in ipairs(matchs) do
-            if string.find(lowerMessage, string.lower(match), 1, true) then
+        local matchCount = tgetn(matchs)
+        for i = 1, matchCount do
+            if strfind(lowerMessage, matchs[i], 1, true) then
                 if Meeting.OnCreate then
-                    Meeting:OnCreate(playerName, string.upper(channel), message, "0", "0", "0",
-                        channel == "hardcore" and "1" or "0")
+                    Meeting:OnCreate(playerName, strupper(channel), message, "0", "0", "0",
+                        channel == "hardcore" and "1" or "0", nil, nil, true)
                 end
                 return
             end

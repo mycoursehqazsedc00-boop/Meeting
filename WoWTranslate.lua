@@ -1,5 +1,13 @@
 Meeting.WT = {}
 
+local strbyte = string.byte
+local strlen  = string.len
+local strsub  = string.sub
+local strgsub = string.gsub
+local strfind = string.find
+local tinsert = table.insert
+local tgetn   = table.getn
+
 local STRINGS = {
     ["-- 成员 --"] = "-- Members --",
     ["<双击>悄悄话"] = "<Double-click> Whisper",
@@ -7,15 +15,61 @@ local STRINGS = {
     ["个"] = "",
 }
 
+local MAX_LOCAL_CACHE = 400
 local commentCache = {}
+local commentCacheCount = 0
+local negativeCache = {}
+local negativeCacheCount = 0
+local cacheTargetLang = nil
 
+local function EnsureCacheLang()
+    local lang = (WoWTranslateDB and WoWTranslateDB.incomingToLang) or "en"
+    if cacheTargetLang ~= lang then
+        commentCache = {}
+        commentCacheCount = 0
+        negativeCache = {}
+        negativeCacheCount = 0
+        cacheTargetLang = lang
+    end
+    return lang
+end
+
+local function SetCommentCache(raw, translated)
+    EnsureCacheLang()
+    negativeCache[raw] = nil
+    if commentCache[raw] == nil then
+        if commentCacheCount >= MAX_LOCAL_CACHE then
+            commentCache = {}
+            commentCacheCount = 0
+        end
+        commentCacheCount = commentCacheCount + 1
+    end
+    commentCache[raw] = translated
+end
+
+local function SetNegativeCache(raw)
+    if negativeCache[raw] == nil then
+        if negativeCacheCount >= MAX_LOCAL_CACHE then
+            negativeCache = {}
+            negativeCacheCount = 0
+        end
+        negativeCacheCount = negativeCacheCount + 1
+    end
+    negativeCache[raw] = true
+end
+
+-- O(1) ring-buffer queue (eliminates O(Q) table.remove(q, 1) shifts)
 local translateQueue = {}
+local qHead = 1
+local qTail = 0
 local translateInFlight = 0
 local translatePendingByText = {}
 local MAX_TRANSLATE_INFLIGHT = 4
 local translating = false
 local translateBatchId = 0
 local activeBatch = nil
+local finishBatchScheduled = false
+local retryScheduled = false
 
 local OUTGOING_LANG_NAMES = {
     zh = "Chinese",
@@ -75,14 +129,30 @@ local function SanitizeMeetingComment(text)
     return text
 end
 
+-- Returns true only when text is already in English AND the active target language is "en".
+-- Strips WoW hyperlink/color escape metadata first so Chinese messages with item links
+-- (e.g. "|cffa335ee|Hitem:19019:...|h[Thunderfury]|h|r 来老板") are never misclassified as English.
 local function IsLikelyEnglish(text)
-    local total = string.len(text or "")
+    if EnsureCacheLang() ~= "en" then
+        return false
+    end
+    if not text or text == "" then
+        return true
+    end
+    local clean = text
+    if strfind(clean, "|", 1, true) then
+        clean = strgsub(clean, "|c%x%x%x%x%x%x%x%x", "")
+        clean = strgsub(clean, "|r", "")
+        clean = strgsub(clean, "|H[^|]*|h", "")
+        clean = strgsub(clean, "|h", "")
+    end
+    local total = strlen(clean)
     if total == 0 then
         return true
     end
     local ascii = 0
     for i = 1, total do
-        if string.byte(text, i) < 128 then
+        if strbyte(clean, i) < 128 then
             ascii = ascii + 1
         end
     end
@@ -217,44 +287,49 @@ function Meeting.WT.LookupCached(text)
     if not text or text == "" or text == "_" then
         return text or ""
     end
-    if commentCache[text] then
-        return commentCache[text]
+    EnsureCacheLang()
+    local hit = commentCache[text]
+    if hit then
+        return hit
     end
-    local quick = Meeting.WT.L(text)
-    if quick ~= text then
-        commentCache[text] = quick
-        return quick
+    if negativeCache[text] then
+        return text
     end
-    -- Hub v2 fast-path: target-language-aware cache + KO/ES/EN glossaries
+    if STRINGS[text] then
+        SetCommentCache(text, STRINGS[text])
+        return STRINGS[text]
+    end
+    -- Hub v3 single-pass fast-path (checks target cache + exact/full glossary once, zero duplicate work)
     if type(WoWTranslate_LookupSync) == "function" then
         local resolved, ok = WoWTranslate_LookupSync(text)
         if ok and resolved and resolved ~= "" then
-            commentCache[text] = resolved
+            SetCommentCache(text, resolved)
             return resolved
         end
+        SetNegativeCache(text)
+        return text
+    end
+    -- Legacy fallback for older WoWTranslate versions
+    local quick = Meeting.WT.L(text)
+    if quick ~= text then
+        SetCommentCache(text, quick)
+        return quick
     end
     if WoWTranslate_CacheGet then
-        -- Unified cache key: check target-scoped key first, then raw key, then legacy "meeting:" prefix.
         local key = (type(WoWTranslate_GetCacheKeyForTarget) == "function")
             and WoWTranslate_GetCacheKeyForTarget(text) or text
         local cached, found = WoWTranslate_CacheGet(key)
         if found then
-            commentCache[text] = cached
+            SetCommentCache(text, cached)
             return cached
-        end
-        if key ~= text then
-            cached, found = WoWTranslate_CacheGet(text)
-            if found then
-                commentCache[text] = cached
-                return cached
-            end
         end
         cached, found = WoWTranslate_CacheGet("meeting:" .. text)
         if found then
-            commentCache[text] = cached
+            SetCommentCache(text, cached)
             return cached
         end
     end
+    SetNegativeCache(text)
     return text
 end
 
@@ -290,35 +365,102 @@ local function FlushTranslateWaiters(text, result)
     end
 end
 
+local function QueueLength()
+    return (qTail >= qHead) and (qTail - qHead + 1) or 0
+end
+
+local function EnqueueText(text)
+    qTail = qTail + 1
+    translateQueue[qTail] = text
+end
+
+local function DequeueText()
+    if qHead > qTail then return nil end
+    local text = translateQueue[qHead]
+    translateQueue[qHead] = nil
+    qHead = qHead + 1
+    if qHead > qTail then
+        qHead = 1
+        qTail = 0
+    end
+    return text
+end
+
+local function RequeueFront(text)
+    if qHead > 1 then
+        qHead = qHead - 1
+        translateQueue[qHead] = text
+    else
+        tinsert(translateQueue, 1, text)
+        qTail = qTail + 1
+    end
+end
+
 local function PumpTranslateQueue()
-    while translateInFlight < MAX_TRANSLATE_INFLIGHT and table.getn(translateQueue) > 0 do
-        local text = table.remove(translateQueue, 1)
-        if not translatePendingByText[text] then
-            -- Skip stale queue entry.
+    while translateInFlight < MAX_TRANSLATE_INFLIGHT and qHead <= qTail do
+        local text = DequeueText()
+        if not text or not translatePendingByText[text] then
+            -- Skip stale queue entry
+        elseif not WoWTranslate_API or not WoWTranslate_API.IsAvailable() then
+            FlushTranslateWaiters(text, text)
         else
-            local sync = Meeting.WT.LookupCached(text)
-            if sync ~= text then
-                FlushTranslateWaiters(text, sync)
-            elseif not WoWTranslate_API or not WoWTranslate_API.IsAvailable() then
-                FlushTranslateWaiters(text, text)
-            else
-                translateInFlight = translateInFlight + 1
-                local callbackFired = false
-                local onDone = function(translation, err)
-                    callbackFired = true
+            translateInFlight = translateInFlight + 1
+            local callbackFired = false
+            local onDone = function(translation, err)
+                callbackFired = true
+                translateInFlight = translateInFlight - 1
+                if translateInFlight < 0 then translateInFlight = 0 end
+                local result = text
+                if translation and translation ~= "" then
+                    SetCommentCache(text, translation)
+                    if type(WoWTranslate_ResolveOrQueue) ~= "function" and type(WoWTranslate_TranslateExternal) ~= "function" and WoWTranslate_CacheSave then
+                        WoWTranslate_CacheSave(text, translation)
+                    end
+                    result = translation
+                end
+                FlushTranslateWaiters(text, result)
+                PumpTranslateQueue()
+            end
+
+            -- Hub v3 single-pass resolve-or-queue (with dedup callback fan-out)
+            if type(WoWTranslate_ResolveOrQueue) == "function" then
+                local syncText, status = WoWTranslate_ResolveOrQueue(text, onDone, "LOW")
+                if syncText then
                     translateInFlight = translateInFlight - 1
                     if translateInFlight < 0 then translateInFlight = 0 end
-                    local result = text
-                    if translation and translation ~= "" then
-                        commentCache[text] = translation
-                        if type(WoWTranslate_TranslateExternal) ~= "function" and WoWTranslate_CacheSave then
-                            WoWTranslate_CacheSave(text, translation)
-                        end
-                        result = translation
+                    SetCommentCache(text, syncText)
+                    FlushTranslateWaiters(text, syncText)
+                elseif status == "dll_unavailable" or status == "empty" or status == "same_lang" or status == "no_text" then
+                    if not callbackFired then
+                        translateInFlight = translateInFlight - 1
+                        if translateInFlight < 0 then translateInFlight = 0 end
+                        FlushTranslateWaiters(text, text)
                     end
-                    FlushTranslateWaiters(text, result)
-                    PumpTranslateQueue()
+                elseif status ~= "queued" and status ~= "dedup_attached" then
+                    if not callbackFired then
+                        translateInFlight = translateInFlight - 1
+                        if translateInFlight < 0 then translateInFlight = 0 end
+                        RequeueFront(text)
+                        if not retryScheduled then
+                            retryScheduled = true
+                            local delay = 0.25
+                            if status == "rate_limited" and WoWTranslate_API and WoWTranslate_API.GetRateLimitInfo then
+                                local isLim, secs = WoWTranslate_API.GetRateLimitInfo()
+                                if isLim and secs and secs > 0 then
+                                    delay = secs + 0.5
+                                else
+                                    delay = 2.0
+                                end
+                            end
+                            C_Timer.After(delay, function()
+                                retryScheduled = false
+                                PumpTranslateQueue()
+                            end)
+                        end
+                    end
+                    return
                 end
+            else
                 local ok
                 if type(WoWTranslate_TranslateExternal) == "function" then
                     ok = WoWTranslate_TranslateExternal(text, onDone, "LOW")
@@ -329,11 +471,11 @@ local function PumpTranslateQueue()
                     if not callbackFired then
                         translateInFlight = translateInFlight - 1
                         if translateInFlight < 0 then translateInFlight = 0 end
-                        table.insert(translateQueue, 1, text)
-                        if not translateQueue._retryScheduled then
-                            translateQueue._retryScheduled = true
+                        RequeueFront(text)
+                        if not retryScheduled then
+                            retryScheduled = true
                             C_Timer.After(0.25, function()
-                                translateQueue._retryScheduled = nil
+                                retryScheduled = false
                                 PumpTranslateQueue()
                             end)
                         end
@@ -369,9 +511,9 @@ function Meeting.WT.TranslateIncoming(text, callback)
 
     if not translatePendingByText[text] then
         translatePendingByText[text] = {}
-        table.insert(translateQueue, text)
+        EnqueueText(text)
     end
-    table.insert(translatePendingByText[text], callback)
+    tinsert(translatePendingByText[text], callback)
     PumpTranslateQueue()
 end
 
@@ -427,7 +569,10 @@ local function TranslateFontString(fontString, text, stillValid, batch)
 end
 
 function Meeting.WT.ScheduleFinishTranslateBatch()
+    if finishBatchScheduled then return end
+    finishBatchScheduled = true
     C_Timer.After(0, function()
+        finishBatchScheduled = false
         Meeting.WT.TryFinishTranslateBatch()
     end)
 end
@@ -439,7 +584,7 @@ function Meeting.WT.TryFinishTranslateBatch()
     if activeBatch.pending > 0 then
         return
     end
-    if translateInFlight > 0 or table.getn(translateQueue) > 0 then
+    if translateInFlight > 0 or QueueLength() > 0 then
         return
     end
 
@@ -481,17 +626,12 @@ function Meeting.WT.TranslateVisible()
         for _, cell in ipairs(listFrame.pool) do
             if cell:IsShown() and cell.activity then
                 local activity = cell.activity
-                local info = Meeting.GetActivityInfo(activity.code)
-                TranslateFontString(cell.nameFrame, info and info.name, function()
-                    return cell.activity == activity
-                end, batch)
-                TranslateFontString(cell.leaderFrame, activity.unitname, function()
-                    return cell.activity == activity
-                end, batch)
                 local comment = activity.comment ~= "_" and activity.comment or ""
-                TranslateFontString(cell.commentFrame, comment, function()
-                    return cell.activity == activity
-                end, batch)
+                if comment ~= "" and not IsLikelyEnglish(comment) then
+                    TranslateFontString(cell.commentFrame, comment, function()
+                        return cell.activity == activity
+                    end, batch)
+                end
             end
         end
     end
@@ -536,7 +676,7 @@ function Meeting.WT.AddTooltipLine(text, r, g, b, a)
     GameTooltip:AddLine(Meeting.WT.TranslateSync(text), r or 1, g or 1, b or 1, a or 1)
 end
 
--- Subscribe to WoWTranslate Hub ON_TRANSLATED push events (zero duplicate DLL calls)
+-- Subscribe to WoWTranslate Hub ON_TRANSLATED push events (O(1) activity lookup + debounced UI)
 local wtHubFrame = CreateFrame("Frame")
 wtHubFrame:RegisterEvent("PLAYER_LOGIN")
 wtHubFrame:SetScript("OnEvent", function()
@@ -545,17 +685,25 @@ wtHubFrame:SetScript("OnEvent", function()
         if not rawText or rawText == "" or not translated or translated == "" then return end
         local activeTarget = (WoWTranslateDB and WoWTranslateDB.incomingToLang) or "en"
         if targetLang and targetLang ~= activeTarget then return end
-        commentCache[rawText] = translated
-        if translatePendingByText[rawText] then
-            FlushTranslateWaiters(rawText, translated)
+
+        -- Fast-skip unrelated chat (Guild/Say/Whisper) so commentCache is never polluted
+        local hasWaiter = (translatePendingByText[rawText] ~= nil)
+        local hasActivity = (Meeting.activitiesByComment and Meeting.activitiesByComment[rawText] ~= nil)
+        if not hasWaiter and not hasActivity then return end
+
+        local finalText = translated
+        if type(WoWTranslate_ReconstructMessage) == "function" then
+            finalText = WoWTranslate_ReconstructMessage(rawText, translated)
         end
-        if Meeting.WT.IsEnabled() and Meeting.BrowserFrame and Meeting.BrowserFrame:IsShown() and Meeting.activities then
-            for i = 1, table.getn(Meeting.activities) do
-                local act = Meeting.activities[i]
-                if act and act.comment == rawText then
-                    Meeting.BrowserFrame:UpdateList()
-                    break
-                end
+        SetCommentCache(rawText, finalText)
+        if hasWaiter then
+            FlushTranslateWaiters(rawText, finalText)
+        end
+        if hasActivity and Meeting.WT.IsEnabled() and Meeting.BrowserFrame and Meeting.BrowserFrame:IsShown() then
+            if Meeting.ScheduleUIUpdate then
+                Meeting.ScheduleUIUpdate(false)
+            else
+                Meeting.BrowserFrame:UpdateList()
             end
         end
     end)

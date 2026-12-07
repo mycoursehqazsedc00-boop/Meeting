@@ -1,72 +1,102 @@
 --[[
-    API: C_Timer
+    API: C_Timer (Pooled single-frame scheduler — zero C++ Frame leaks)
 ]]
-local function GenerateTimer()
-    local Timer       = CreateFrame("Frame")
-    local TimerObject = {}
+if not C_Timer then
+    local activeTimers = {}
+    local timerCount = 0
+    local schedulerFrame = CreateFrame("Frame")
+    schedulerFrame:Hide()
 
-    Timer.Infinite    = 0  -- -1 infinite，0 stop，1..n loop n times
-    Timer.ElapsedTime = 0
-    
-    function Timer:Start(duration, callback)
-        if type(duration) ~= "number" then
-            duration = 0
-        end
-        
-        self:SetScript("OnUpdate", function()
-            self.ElapsedTime = self.ElapsedTime + arg1
- 
-            if self.ElapsedTime >= duration and type(callback) == "function" then
-                callback()
-
-                self.ElapsedTime = 0
-    
-                if self.Infinite == 0 then
-                    self:SetScript("OnUpdate", nil) 
-                elseif self.Infinite > 0 then
-                    self.Infinite = self.Infinite - 1
+    schedulerFrame:SetScript("OnUpdate", function()
+        local dt = arg1 or 0
+        -- Snapshot current timer count so timers scheduled inside callbacks run on the NEXT frame
+        -- (prevents same-frame infinite recursion on C_Timer.After(0, self)).
+        local limit = timerCount
+        local i = 1
+        while i <= limit do
+            local t = activeTimers[i]
+            if not t or t.cancelled then
+                activeTimers[i] = activeTimers[limit]
+                activeTimers[limit] = activeTimers[timerCount]
+                activeTimers[timerCount] = nil
+                limit = limit - 1
+                timerCount = timerCount - 1
+            else
+                t.elapsed = t.elapsed + dt
+                if t.elapsed >= t.duration then
+                    t.elapsed = 0
+                    local cb = t.callback
+                    local keep = false
+                    if t.remaining == -1 then
+                        keep = true
+                    elseif t.remaining > 1 then
+                        t.remaining = t.remaining - 1
+                        keep = true
+                    else
+                        t.cancelled = true
+                    end
+                    if not keep then
+                        activeTimers[i] = activeTimers[limit]
+                        activeTimers[limit] = activeTimers[timerCount]
+                        activeTimers[timerCount] = nil
+                        limit = limit - 1
+                        timerCount = timerCount - 1
+                    else
+                        i = i + 1
+                    end
+                    if type(cb) == "function" then
+                        pcall(cb)
+                    end
+                else
+                    i = i + 1
                 end
             end
-        end)
-    end
-    
-    function TimerObject:IsCancelled()
-        return not Timer:GetScript("OnUpdate")
-    end
-    
-    function TimerObject:Cancel()
-        if Timer:GetScript("OnUpdate") then
-            Timer:SetScript("OnUpdate", nil) 
-            Timer.Infinite    = 0
-            Timer.ElapsedTime = 0
         end
+        if timerCount <= 0 then
+            timerCount = 0
+            schedulerFrame:Hide()
+        end
+    end)
+
+    local function CreateTimerHandle(duration, callback, remaining)
+        if type(duration) ~= "number" or duration < 0 then
+            duration = 0
+        end
+        local entry = {
+            duration  = duration,
+            elapsed   = 0,
+            callback  = callback,
+            remaining = remaining or 1,
+            cancelled = false,
+        }
+        timerCount = timerCount + 1
+        activeTimers[timerCount] = entry
+        schedulerFrame:Show()
+
+        local handle = {}
+        function handle:IsCancelled()
+            return entry.cancelled
+        end
+        function handle:Cancel()
+            entry.cancelled = true
+            entry.callback = nil
+        end
+        return handle
     end
 
-    return Timer, TimerObject
+    C_Timer = {
+        After = function(duration, callback)
+            CreateTimerHandle(duration, callback, 1)
+        end,
+        NewTimer = function(duration, callback)
+            return CreateTimerHandle(duration, callback, 1)
+        end,
+        NewTicker = function(duration, callback, iterations)
+            local rem = -1
+            if type(iterations) == "number" and iterations > 0 then
+                rem = iterations
+            end
+            return CreateTimerHandle(duration, callback, rem)
+        end,
+    }
 end
-
-C_Timer = C_Timer or {
-    After = function (duration, callback)
-        GenerateTimer():Start(duration, callback)
-    end,
-    NewTimer = function (duration, callback)
-        local timer, timerObj = GenerateTimer()
-        
-        timer:Start(duration, callback)
-
-        return timerObj
-    end,
-    NewTicker = function (duration, callback, ...)
-        local timer, timerObj = GenerateTimer()
-        local iterations = unpack(arg)
-
-        if type(iterations) ~= "number" or iterations < 0 then
-            iterations = 0  -- will be infinite
-        end
-
-        timer.Infinite = iterations - 1
-        timer:Start(duration, callback)
-
-        return timerObj
-    end
-}
