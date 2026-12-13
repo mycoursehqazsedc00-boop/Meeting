@@ -681,7 +681,7 @@ local wtHubFrame = CreateFrame("Frame")
 wtHubFrame:RegisterEvent("PLAYER_LOGIN")
 wtHubFrame:SetScript("OnEvent", function()
     if type(WoWTranslate_RegisterCallback) ~= "function" then return end
-    WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated, targetLang)
+    WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated, targetLang, reconstructed)
         if not rawText or rawText == "" or not translated or translated == "" then return end
         local activeTarget = (WoWTranslateDB and WoWTranslateDB.incomingToLang) or "en"
         if targetLang and targetLang ~= activeTarget then return end
@@ -691,10 +691,8 @@ wtHubFrame:SetScript("OnEvent", function()
         local hasActivity = (Meeting.activitiesByComment and Meeting.activitiesByComment[rawText] ~= nil)
         if not hasWaiter and not hasActivity then return end
 
-        local finalText = translated
-        if type(WoWTranslate_ReconstructMessage) == "function" then
-            finalText = WoWTranslate_ReconstructMessage(rawText, translated)
-        end
+        local finalText = (reconstructed and reconstructed ~= "") and reconstructed
+            or ((type(WoWTranslate_ReconstructMessage) == "function") and WoWTranslate_ReconstructMessage(rawText, translated) or translated)
         SetCommentCache(rawText, finalText)
         if hasWaiter then
             FlushTranslateWaiters(rawText, finalText)

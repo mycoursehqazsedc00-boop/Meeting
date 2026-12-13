@@ -971,6 +971,8 @@ function Meeting.NotifyTaskbar()
     if Meeting.HasUnitXP() then
         lastTaskbarNotify = now
         pcall(UnitXP, "notify", "taskbarIcon")
+        -- UnitXP SP3 v94: plays Windows system chime only when WoW is in the background
+        pcall(UnitXP, "notify", "systemSound", "SystemAsterisk")
     elseif type(FlashClientIcon) == "function" then
         lastTaskbarNotify = now
         pcall(FlashClientIcon, true)
@@ -1003,7 +1005,11 @@ SlashCmdList["MEETING"] = function(msg, editbox)
     if cmd == "status" then
         local chId = GetChannelName(Meeting.channel)
         local hasCAPI = (CLASSIC_API_VERSION ~= nil) and ("v" .. tostring(CLASSIC_API_VERSION)) or "No"
-        local hasXP = Meeting.HasUnitXP() and "Yes" or "No"
+        local hasXP = "No"
+        if Meeting.HasUnitXP() then
+            local okTag, tag = pcall(UnitXP, "version", "tag")
+            hasXP = (okTag and tag) and tostring(tag) or "Yes"
+        end
         local hasWT = (type(WoWTranslate_API) == "table" and WoWTranslate_API.IsAvailable and WoWTranslate_API.IsAvailable()) and "Connected" or (type(WoWTranslate_CacheGet) == "function" and "Cache-only" or "No")
         local hasDBB = (type(DBB2) == "table" and DBB2.api) and "Linked" or "No"
         mprint("|cFF00FF00[Meeting Status]|r Channel " .. tostring(Meeting.channel) .. ": " .. (chId ~= 0 and ("Joined (#" .. chId .. ")") or "Not joined"))

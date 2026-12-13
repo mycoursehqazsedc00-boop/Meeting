@@ -1544,6 +1544,21 @@ local function MatchTextSearch(activity, searchText)
     if cLower and string.find(cLower, searchText, 1, true) then
         return true
     end
+    -- Bilingual search: also match against cached WoWTranslate translation
+    if activity.comment and Meeting.WT and Meeting.WT.LookupCached then
+        local tr = Meeting.WT.LookupCached(activity.comment)
+        if tr and tr ~= "" and tr ~= activity.comment then
+            local trLower = (activity._trCommentSrc == tr) and activity._trCommentLower
+            if not trLower then
+                trLower = string.lower(tr)
+                activity._trCommentSrc = tr
+                activity._trCommentLower = trLower
+            end
+            if string.find(trLower, searchText, 1, true) then
+                return true
+            end
+        end
+    end
     local uLower = activity._unitLower or (activity.unitname and string.lower(activity.unitname))
     if uLower and string.find(uLower, searchText, 1, true) then
         return true
