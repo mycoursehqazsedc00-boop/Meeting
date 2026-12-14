@@ -714,6 +714,12 @@ function Meeting.GetPlayerScore()
             return score
         end
     end
+    if Meeting.Mods and Meeting.Mods.GetPlayerItemLevel then
+        local ilvl = Meeting.Mods.GetPlayerItemLevel()
+        if ilvl and ilvl > 0 then
+            return ilvl
+        end
+    end
     return 0
 end
 

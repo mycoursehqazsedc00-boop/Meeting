@@ -25,6 +25,9 @@ function Meeting.Settings.EnsureDefaults()
     if MEETING_DB.translateEnabled == nil then
         MEETING_DB.translateEnabled = 0
     end
+    if MEETING_DB.notifyTaskbar == nil then
+        MEETING_DB.notifyTaskbar = 1
+    end
 end
 
 function Meeting.Settings.GetFontSize(fallback)
@@ -36,6 +39,15 @@ end
 
 function Meeting.Settings.UsesBlizzardBorders()
     return MEETING_DB and MEETING_DB.blizzardBorders == 1
+end
+
+function Meeting.Settings.UsesTaskbarNotify()
+    return not MEETING_DB or MEETING_DB.notifyTaskbar ~= 0
+end
+
+function Meeting.Settings.SetTaskbarNotify(enabled)
+    MEETING_DB.notifyTaskbar = enabled and 1 or 0
+    Meeting.Settings.Apply()
 end
 
 function Meeting.Settings.GetBackgroundOpacity()
@@ -67,6 +79,9 @@ function Meeting.Settings.Apply()
     end
     if Meeting.SettingsFrame and Meeting.SettingsFrame.opacityLabel then
         Meeting.SettingsFrame.opacityLabel:SetText(tostring(Meeting.Settings.GetBackgroundOpacity()) .. "%")
+    end
+    if Meeting.SettingsFrame and Meeting.SettingsFrame.notifyCheck then
+        Meeting.SettingsFrame.notifyCheck:SetChecked(Meeting.Settings.UsesTaskbarNotify())
     end
     if Meeting.WT and Meeting.WT.UpdateHeaderButtons then
         Meeting.WT.UpdateHeaderButtons()
@@ -117,8 +132,9 @@ local function CreateSettingsFrame()
 
     Meeting.Settings.EnsureDefaults()
 
+    local hasUnitXP = Meeting.Mods and Meeting.Mods.HasUnitXP and Meeting.Mods.HasUnitXP()
     local width = 280
-    local height = 220
+    local height = hasUnitXP and 245 or 220
     local frame = Meeting.GUI.CreateFrame({
         name = "MeetingSettingsFrame",
         width = width,
@@ -294,6 +310,37 @@ local function CreateSettingsFrame()
             y = 0,
         },
     })
+
+    if hasUnitXP then
+        local notifyCheck = Meeting.GUI.CreateCheck({
+            parent = frame,
+            anchor = {
+                point = "TOPLEFT",
+                relative = frame,
+                relativePoint = "TOPLEFT",
+                x = 12,
+                y = -156,
+            },
+            checked = Meeting.Settings.UsesTaskbarNotify(),
+            click = function(checked)
+                Meeting.Settings.SetTaskbarNotify(checked)
+            end,
+        })
+        frame.notifyCheck = notifyCheck
+
+        Meeting.GUI.CreateText({
+            parent = frame,
+            text = "Taskbar alert on applicant",
+            fontSize = 14,
+            anchor = {
+                point = "LEFT",
+                relative = notifyCheck,
+                relativePoint = "RIGHT",
+                x = 4,
+                y = 0,
+            },
+        })
+    end
 
     Meeting.GUI.CreateButton({
         parent = frame,

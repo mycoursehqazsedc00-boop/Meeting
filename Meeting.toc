@@ -11,6 +11,7 @@
 Util.lua
 Compat.lua
 Init.lua
+ClientMods.lua
 GUI.lua
 Settings.lua
 WoWTranslate.lua

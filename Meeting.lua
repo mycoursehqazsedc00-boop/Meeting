@@ -966,6 +966,7 @@ function Meeting.IsAFK()
 end
 
 function Meeting.NotifyTaskbar()
+    if MEETING_DB and MEETING_DB.notifyTaskbar == 0 then return end
     local now = GetTime()
     if now - lastTaskbarNotify < 5 then return end
     if Meeting.HasUnitXP() then
