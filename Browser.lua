@@ -66,6 +66,16 @@ browserFrame:SetScript("OnEvent", function()
     end
 end)
 Meeting.BrowserFrame = browserFrame
+do
+    local prevOnHide = browserFrame:GetScript("OnHide")
+    browserFrame:SetScript("OnHide", function()
+        if prevOnHide then prevOnHide() end
+        if not (Meeting.CreatorFrame and Meeting.CreatorFrame:IsShown())
+           and Meeting.WT and Meeting.WT.CancelPending then
+            Meeting.WT.CancelPending()
+        end
+    end)
+end
 browserFrame:EnableMouse(true)
 browserFrame:EnableMouseWheel(true)
 Meeting.searchInfo.category = ""

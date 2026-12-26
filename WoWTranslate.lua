@@ -419,12 +419,14 @@ local function PumpTranslateQueue()
                     result = translation
                 end
                 FlushTranslateWaiters(text, result)
-                PumpTranslateQueue()
+                if err ~= "cancelled" then
+                    PumpTranslateQueue()
+                end
             end
 
-            -- Hub v3 single-pass resolve-or-queue (with dedup callback fan-out)
+            -- Hub v3.3 single-pass resolve-or-queue (with dedup callback fan-out & scope cancellation)
             if type(WoWTranslate_ResolveOrQueue) == "function" then
-                local syncText, status = WoWTranslate_ResolveOrQueue(text, onDone, "LOW")
+                local syncText, status = WoWTranslate_ResolveOrQueue(text, onDone, "LOW", "Meeting")
                 if syncText then
                     translateInFlight = translateInFlight - 1
                     if translateInFlight < 0 then translateInFlight = 0 end
@@ -515,6 +517,18 @@ function Meeting.WT.TranslateIncoming(text, callback)
     end
     tinsert(translatePendingByText[text], callback)
     PumpTranslateQueue()
+end
+
+function Meeting.WT.CancelPending()
+    while qHead <= qTail do
+        local queuedText = DequeueText()
+        if queuedText then
+            FlushTranslateWaiters(queuedText, queuedText)
+        end
+    end
+    if WoWTranslate_API and WoWTranslate_API.CancelScope then
+        WoWTranslate_API.CancelScope("Meeting")
+    end
 end
 
 function Meeting.WT.TranslateOutgoing(text, callback)
