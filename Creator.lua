@@ -274,6 +274,99 @@ local closeButton = Meeting.GUI.CreateButton({
 })
 closeButton:Disable()
 
+local ANNOUNCE_COOLDOWN = 60
+local lastAnnounceTime = 0
+local announceTicker = nil
+local announceButton
+
+local function FindAnnounceChannel()
+    local candidates = { "world", "LookingForGroup", "lfg" }
+    for i = 1, table.getn(candidates) do
+        local chId, chName = GetChannelName(candidates[i])
+        if chId and chId > 0 then
+            return chId, chName or candidates[i]
+        end
+    end
+    return nil, nil
+end
+
+local function UpdateAnnounceButtonState()
+    if not announceButton then return end
+    local rem = ANNOUNCE_COOLDOWN - (GetTime() - lastAnnounceTime)
+    if rem > 0 and lastAnnounceTime > 0 then
+        announceButton:SetText("Announce (" .. math.ceil(rem) .. "s)")
+        announceButton:Disable()
+        return
+    end
+    if announceTicker then
+        announceTicker:Cancel()
+        announceTicker = nil
+    end
+    announceButton:SetText("Announce")
+    if not string.isempty(Meeting.createInfo.code) and Meeting.IsGroupLeader() then
+        announceButton:Enable()
+    else
+        announceButton:Disable()
+    end
+end
+
+announceButton = Meeting.GUI.CreateButton({
+    parent = creatorInfoFrame,
+    width = 220,
+    height = 24,
+    text = "Announce",
+    type = Meeting.GUI.BUTTON_TYPE.PRIMARY,
+    anchor = {
+        point = "TOPLEFT",
+        relative = closeButton,
+        relativePoint = "BOTTOMLEFT",
+        x = 0,
+        y = -10
+    },
+    click = function()
+        local now = GetTime()
+        if lastAnnounceTime > 0 and (now - lastAnnounceTime) < ANNOUNCE_COOLDOWN then
+            return
+        end
+        local code = Meeting.createInfo.code
+        if string.isempty(code) then
+            return
+        end
+        local chId, chName = FindAnnounceChannel()
+        if not chId then
+            DEFAULT_CHAT_FRAME:AddMessage("|cFFFF0000Meeting|r: Join World or LookingForGroup channel to announce.")
+            return
+        end
+        commentFrame:ClearFocus()
+        local actName = Meeting.GetActivityInfo(code).name
+        local owner = Meeting:OwnerActivity()
+        local members = owner and owner.members or (table.getn(Meeting.members) + 1)
+        local maxM = Meeting.GetActivityMaxMembers(code)
+        local comment = string.trim(commentFrame:GetText() or Meeting.createInfo.comment or "")
+        local msg = "[" .. actName .. "] (" .. members .. "/" .. maxM .. ")"
+        if comment ~= "" and comment ~= "_" then
+            msg = msg .. " - " .. comment
+        end
+        SendChatMessage(msg, "CHANNEL", nil, chId)
+        lastAnnounceTime = now
+        DEFAULT_CHAT_FRAME:AddMessage("|cFF00FF00Meeting|r: Announced to " .. chName .. ".")
+        UpdateAnnounceButtonState()
+        if not announceTicker then
+            announceTicker = C_Timer.NewTicker(1, UpdateAnnounceButtonState, ANNOUNCE_COOLDOWN)
+        end
+    end
+})
+announceButton:Disable()
+announceButton:SetScript("OnEnter", function()
+    GameTooltip:SetOwner(this, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Broadcast to World / LFG", 1, 1, 1)
+    GameTooltip:AddLine("Sends [Activity] (X/Y) - Note to World or LookingForGroup (60s cooldown).", 0.8, 0.8, 0.8, 1)
+    GameTooltip:Show()
+end)
+announceButton:SetScript("OnLeave", function()
+    GameTooltip:Hide()
+end)
+
 local applicantListHeaderFrame = Meeting.GUI.CreateFrame({
     parent = creatorFrame,
     width = 504,
@@ -388,6 +481,12 @@ local applicantListFrame = Meeting.GUI.CreateListFrame({
                 GameTooltip:SetText(this.applicant.name, this.classColor.r, this.classColor.g, this.classColor.b, 1)
                 if (this.applicant.score or 0) > 0 then
                     GameTooltip:AddLine("Item Level: " .. this.applicant.score)
+                end
+                if Meeting.Mods and Meeting.Mods.PeekPlayerGear then
+                    local liveIlvl, enchCount, enchTotal = Meeting.Mods.PeekPlayerGear(this.applicant.name)
+                    if liveIlvl and liveIlvl > 0 then
+                        GameTooltip:AddLine("Live Gear: ~" .. liveIlvl .. " ilvl (" .. enchCount .. "/" .. enchTotal .. " enchanted)", 0.4, 0.9, 1)
+                    end
                 end
 
                 local appLevel = this.applicant.level or 0
@@ -701,10 +800,13 @@ function Meeting.CreatorFrame.UpdateActivity()
         if not Meeting.IsGroupLeader() then
             createButton:Hide()
             closeButton:Hide()
+            announceButton:Hide()
             translateButton:Hide()
         else
             createButton:Show()
             closeButton:Show()
+            announceButton:Show()
+            UpdateAnnounceButtonState()
             Meeting.CreatorFrame.UpdateTranslateButton()
         end
     elseif Meeting.joinedActivity then
@@ -713,6 +815,7 @@ function Meeting.CreatorFrame.UpdateActivity()
         selectButton:Disable()
         createButton:Hide()
         closeButton:Hide()
+        announceButton:Hide()
         translateButton:Hide()
     else
         selectButton:SetText("Select Activity")
@@ -720,6 +823,7 @@ function Meeting.CreatorFrame.UpdateActivity()
         selectButton:Disable()
         createButton:Hide()
         closeButton:Hide()
+        announceButton:Hide()
         translateButton:Hide()
     end
 end

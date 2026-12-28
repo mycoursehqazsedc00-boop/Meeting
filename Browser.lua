@@ -1123,6 +1123,7 @@ local function CreateRequestPrompt(config)
 
         config._confirm = function()
             local text = parent._noteInput and parent._noteInput:GetText() or ""
+            text = string.gsub(text, "[\r\n]+", " ")
             text = string.gsub(text, ":", "：")
             config.confirm(text, MEETING_DB.role)
         end
@@ -1137,6 +1138,7 @@ local function CreateRequestPrompt(config)
         end
         parent._confirmFn = function()
             local text = parent._noteInput and parent._noteInput:GetText() or ""
+            text = string.gsub(text, "[\r\n]+", " ")
             text = string.gsub(text, ":", "：")
             config.confirm(text, MEETING_DB.role)
         end
@@ -1211,6 +1213,13 @@ local activityListFrame = Meeting.GUI.CreateListFrame({
                     GameTooltip:AddLine(
                         format('%s |cff%02x%02x%02x%s|r', LEVEL, color.r * 255, color.g * 255, color.b * 255,
                             this.level), 1, 1, 1)
+                end
+
+                if this.activity and this.activity.category == "RAID" and Meeting.GetRaidLockoutInfo then
+                    local saved = Meeting.GetRaidLockoutInfo(this.activity.code)
+                    if saved then
+                        GameTooltip:AddLine("Warning: You are saved to this raid (ID: " .. tostring(saved.id) .. ")", 1, 0.5, 0, 1)
+                    end
                 end
 
                 if this.comment ~= "_" then
@@ -1447,7 +1456,16 @@ local function ReloadCell(frame, activity)
     end
     local classColor = activity.classColor
     frame.leaderFrame:SetTextColor(classColor.r, classColor.g, classColor.b)
-    frame.hcFrame:SetText(activity.isHC and "HC" or "")
+    local saved = (activity.category == "RAID" and Meeting.GetRaidLockoutInfo) and Meeting.GetRaidLockoutInfo(activity.code) or nil
+    if activity.isHC and saved then
+        frame.hcFrame:SetText("HC |cffff8000[Saved]|r")
+    elseif activity.isHC then
+        frame.hcFrame:SetText("HC")
+    elseif saved then
+        frame.hcFrame:SetText("|cffff8000[Saved]|r")
+    else
+        frame.hcFrame:SetText("")
+    end
     local maxMambers = Meeting.GetActivityMaxMembers(activity.code)
     local isChat = activity:IsChat()
     if isChat then

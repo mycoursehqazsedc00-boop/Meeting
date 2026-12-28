@@ -129,6 +129,7 @@ f:RegisterEvent("PARTY_MEMBERS_CHANGED")
 f:RegisterEvent("PARTY_LEADER_CHANGED")
 f:RegisterEvent("RAID_ROSTER_UPDATE")
 f:RegisterEvent("SPELLS_CHANGED")
+f:RegisterEvent("UPDATE_INSTANCE_INFO")
 f:SetScript("OnEvent", function()
     if event == "CHAT_MSG_CHANNEL" then
         local _, _, source = string.find(arg4, "(%d+)%.")
@@ -186,6 +187,9 @@ f:SetScript("OnEvent", function()
         C_Timer.After(2, function()
             Meeting.CheckLFTChannel()
             Meeting.CheckPlayerHCMode()
+            if type(RequestRaidInfo) == "function" then
+                RequestRaidInfo()
+            end
             if not Meeting.versionSent then
                 Meeting.versionSent = true
                 Meeting.Message.SendVersion()
@@ -226,6 +230,8 @@ f:SetScript("OnEvent", function()
         end
     elseif event == "SPELLS_CHANGED" then
         Meeting.CheckPlayerHCMode()
+    elseif event == "UPDATE_INSTANCE_INFO" then
+        Meeting.RefreshSavedRaids()
     end
 end)
 
@@ -254,6 +260,63 @@ f:SetScript("OnUpdate", function()
         end
     end
 end)
+
+local savedRaids = {}
+
+local RAID_LOCKOUT_ALIASES = {
+    ["temple of ahn'qiraj"] = { "ahn'qiraj", "temple of ahn'qiraj" },
+    ["ruins of ahn'qiraj"] = { "ruins of ahn'qiraj" },
+    ["tower of karazhan"] = { "karazhan", "tower of karazhan", "upper karazhan halls" },
+    ["lower karazhan halls"] = { "lower karazhan halls" },
+    ["onyxia's lair"] = { "onyxia's lair" },
+    ["molten core"] = { "molten core" },
+    ["blackwing lair"] = { "blackwing lair" },
+    ["zul'gurub"] = { "zul'gurub" },
+    ["naxxramas"] = { "naxxramas" },
+    ["emerald sanctum"] = { "emerald sanctum" },
+    ["timbermaw hold"] = { "timbermaw hold" },
+}
+
+function Meeting.RefreshSavedRaids()
+    savedRaids = {}
+    if type(GetNumSavedInstances) ~= "function" or type(GetSavedInstanceInfo) ~= "function" then
+        return
+    end
+    local num = GetNumSavedInstances() or 0
+    for i = 1, num do
+        local name, id, reset = GetSavedInstanceInfo(i)
+        if name and name ~= "" then
+            savedRaids[string.lower(name)] = { name = name, id = id, reset = reset }
+        end
+    end
+    if Meeting.BrowserFrame and Meeting.BrowserFrame:IsShown() then
+        Meeting.BrowserFrame:UpdateList(true)
+    end
+end
+
+function Meeting.GetRaidLockoutInfo(code)
+    if not code or code == "" then
+        return nil
+    end
+    local info = Meeting.GetActivityInfo(code)
+    if not info or not info.name then
+        return nil
+    end
+    local lowerName = string.lower(info.name)
+    if savedRaids[lowerName] then
+        return savedRaids[lowerName]
+    end
+    local aliases = RAID_LOCKOUT_ALIASES[lowerName]
+    if aliases then
+        for i = 1, table.getn(aliases) do
+            local hit = savedRaids[aliases[i]]
+            if hit then
+                return hit
+            end
+        end
+    end
+    return nil
+end
 
 function Meeting.CheckPlayerHCMode()
     local isHC = false
@@ -523,12 +586,26 @@ end
 -- O(1) hash indices & shared metatable for activities
 Meeting.activitiesByCreator = Meeting.activitiesByCreator or {}
 Meeting.activitiesByComment = Meeting.activitiesByComment or {}
+Meeting.activitiesByTemplate = Meeting.activitiesByTemplate or {}
 
-local function RegisterActivityComment(comment, item)
-    if not comment or comment == "" or not item then return end
-    local bucket = Meeting.activitiesByComment[comment]
+local function ExtractTemplateKey(comment)
+    if not comment or comment == "" or comment == "_" then return nil end
+    if type(WoWTranslate_GetCacheKeyForTarget) ~= "function" then return nil end
+    if not string.find(comment, "|H", 1, true) then return nil end
+    local cacheKey = WoWTranslate_GetCacheKeyForTarget(comment)
+    if not cacheKey or cacheKey == "" then return nil end
+    local sepPos = string.find(cacheKey, "\2", 1, true)
+    if sepPos and sepPos > 1 and sepPos <= 6 then
+        return string.sub(cacheKey, sepPos + 1)
+    end
+    return cacheKey
+end
+
+local function AddToBucket(map, key, item)
+    if not key or key == "" or not item then return end
+    local bucket = map[key]
     if not bucket then
-        Meeting.activitiesByComment[comment] = { item }
+        map[key] = { item }
     else
         for i = 1, table.getn(bucket) do
             if bucket[i] == item then return end
@@ -537,9 +614,9 @@ local function RegisterActivityComment(comment, item)
     end
 end
 
-local function UnregisterActivityComment(comment, item)
-    if not comment or comment == "" or not item then return end
-    local bucket = Meeting.activitiesByComment[comment]
+local function RemoveFromBucket(map, key, item)
+    if not key or key == "" or not item then return end
+    local bucket = map[key]
     if not bucket then return end
     for i = table.getn(bucket), 1, -1 do
         if bucket[i] == item then
@@ -548,7 +625,25 @@ local function UnregisterActivityComment(comment, item)
         end
     end
     if table.getn(bucket) == 0 then
-        Meeting.activitiesByComment[comment] = nil
+        map[key] = nil
+    end
+end
+
+local function RegisterActivityComment(comment, item)
+    if not comment or comment == "" or not item then return end
+    AddToBucket(Meeting.activitiesByComment, comment, item)
+    local tmpl = ExtractTemplateKey(comment)
+    if tmpl then
+        AddToBucket(Meeting.activitiesByTemplate, tmpl, item)
+    end
+end
+
+local function UnregisterActivityComment(comment, item)
+    if not comment or comment == "" or not item then return end
+    RemoveFromBucket(Meeting.activitiesByComment, comment, item)
+    local tmpl = ExtractTemplateKey(comment)
+    if tmpl then
+        RemoveFromBucket(Meeting.activitiesByTemplate, tmpl, item)
     end
 end
 

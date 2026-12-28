@@ -531,6 +531,25 @@ function Meeting.WT.CancelPending()
     end
 end
 
+local function UTF8SafeTruncate(str, maxBytes)
+    if not str or strlen(str) <= maxBytes then
+        return str
+    end
+    local nextB = strbyte(str, maxBytes + 1)
+    if not nextB or nextB < 128 or nextB >= 192 then
+        return strsub(str, 1, maxBytes)
+    end
+    local i = maxBytes
+    while i > 0 do
+        local b = strbyte(str, i)
+        if b < 128 or b >= 192 then
+            return strsub(str, 1, i - 1)
+        end
+        i = i - 1
+    end
+    return ""
+end
+
 function Meeting.WT.TranslateOutgoing(text, callback)
     if not callback then
         return
@@ -549,9 +568,7 @@ function Meeting.WT.TranslateOutgoing(text, callback)
     WoWTranslate_API.TranslateOutgoing(textToTranslate, function(translation, err)
         if translation and translation ~= "" then
             translation = SanitizeMeetingComment(translation)
-            if string.len(translation) > 200 then
-                translation = string.sub(translation, 1, 200)
-            end
+            translation = UTF8SafeTruncate(translation, 200)
             callback(translation, nil)
         else
             callback(nil, err or "Translation failed")
@@ -695,7 +712,7 @@ local wtHubFrame = CreateFrame("Frame")
 wtHubFrame:RegisterEvent("PLAYER_LOGIN")
 wtHubFrame:SetScript("OnEvent", function()
     if type(WoWTranslate_RegisterCallback) ~= "function" then return end
-    WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated, targetLang, reconstructed)
+    WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated, targetLang, reconstructed, templateKey)
         if not rawText or rawText == "" or not translated or translated == "" then return end
         local activeTarget = (WoWTranslateDB and WoWTranslateDB.incomingToLang) or "en"
         if targetLang and targetLang ~= activeTarget then return end
@@ -703,7 +720,9 @@ wtHubFrame:SetScript("OnEvent", function()
         -- Fast-skip unrelated chat (Guild/Say/Whisper) so commentCache is never polluted
         local hasWaiter = (translatePendingByText[rawText] ~= nil)
         local hasActivity = (Meeting.activitiesByComment and Meeting.activitiesByComment[rawText] ~= nil)
-        if not hasWaiter and not hasActivity then return end
+        local tmplBucket = (templateKey and templateKey ~= "" and Meeting.activitiesByTemplate)
+            and Meeting.activitiesByTemplate[templateKey] or nil
+        if not hasWaiter and not hasActivity and not tmplBucket then return end
 
         local finalText = (reconstructed and reconstructed ~= "") and reconstructed
             or ((type(WoWTranslate_ReconstructMessage) == "function") and WoWTranslate_ReconstructMessage(rawText, translated) or translated)
@@ -711,7 +730,17 @@ wtHubFrame:SetScript("OnEvent", function()
         if hasWaiter then
             FlushTranslateWaiters(rawText, finalText)
         end
-        if hasActivity and Meeting.WT.IsEnabled() and Meeting.BrowserFrame and Meeting.BrowserFrame:IsShown() then
+        if tmplBucket then
+            for i = 1, table.getn(tmplBucket) do
+                local act = tmplBucket[i]
+                if act and act.comment and act.comment ~= rawText and act.comment ~= "_" then
+                    local sibText = (type(WoWTranslate_ReconstructMessage) == "function")
+                        and WoWTranslate_ReconstructMessage(act.comment, translated) or translated
+                    SetCommentCache(act.comment, sibText)
+                end
+            end
+        end
+        if (hasActivity or tmplBucket) and Meeting.WT.IsEnabled() and Meeting.BrowserFrame and Meeting.BrowserFrame:IsShown() then
             if Meeting.ScheduleUIUpdate then
                 Meeting.ScheduleUIUpdate(false)
             else
